@@ -25,7 +25,9 @@ class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .sound])
+        // A passive request only updates a banner that already alerted
+        let isQuiet = notification.request.content.interruptionLevel == .passive
+        completionHandler(isQuiet ? [.list] : [.banner, .sound])
     }
 
     // When the user taps the notification.

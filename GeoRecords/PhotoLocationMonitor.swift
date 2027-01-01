@@ -355,9 +355,9 @@ class PhotoLocationMonitor: NSObject, ObservableObject {
             allChecks.append((.fromHome, distance, distanceThreshold))
         }
 
-        // Check each record type across all timeframes, collecting notifiable timeframes
-        // per type so we can post ONE "biggest achievement" notification per type
-        var notifiableTimeFrames: [String: Set<TimeFrame>] = [:]
+        // Check each record type across all timeframes, collecting the alerts per type
+        // so we can post ONE "biggest achievement" notification per type
+        var alerts: [String: [TimeFrame: RecordAlert]] = [:]
 
         for check in allChecks {
             for timeFrame in TimeFrame.userVisibleCases {
@@ -375,22 +375,15 @@ class PhotoLocationMonitor: NSObject, ObservableObject {
                 if result.created {
                     recordsCreated.append("\(check.type.rawValue) (\(timeFrame.rawValue))")
                 }
-                if result.notifiable {
-                    notifiableTimeFrames[check.type.rawValue, default: []].insert(timeFrame)
+                if result.alert != .none {
+                    alerts[check.type.rawValue, default: [:]][timeFrame] = result.alert
                 }
             }
         }
 
-        // One notification per record type with the most significant timeframe beaten
-        // (lifetime > yearly > monthly), matching RecordManager.updateRecords —
-        // and matching its import-suppression window too
-        if sendNotifications && !RecordManager.shared.isSuppressingNotifications {
-            let recordManager = RecordManager.shared
-            for (type, timeFrames) in notifiableTimeFrames {
-                guard let best = TimeFrame.mostSignificant(of: timeFrames),
-                      let detail = recordManager.getRecord(type: type, timeFrame: best) else { continue }
-                recordManager.sendRecordNotification(recordType: type, detail: detail)
-            }
+        // Same rules as a location fix, including the import-suppression window
+        if sendNotifications {
+            RecordManager.shared.announce(alerts)
         }
 
         if !recordsCreated.isEmpty {
@@ -407,8 +400,8 @@ class PhotoLocationMonitor: NSObject, ObservableObject {
     }
 
     /// Check if a photo should create or replace a record.
-    /// Does NOT post notifications: checkPhotoForRecords aggregates the notifiable
-    /// results into one "biggest achievement" notification per record type.
+    /// Does NOT post notifications: checkPhotoForRecords aggregates the alerts
+    /// into one "biggest achievement" notification per record type.
     private func checkAndCreateRecord(
         recordType: RecordType,
         value: Double,
@@ -418,7 +411,7 @@ class PhotoLocationMonitor: NSObject, ObservableObject {
         timeFrame: TimeFrame,
         asset: PHAsset,
         cloudId: String?
-    ) async -> (created: Bool, notifiable: Bool) {
+    ) async -> (created: Bool, alert: RecordAlert) {
         let recordManager = RecordManager.shared
         let historyManager = RecordHistoryManager.shared
         let settings = SettingsManager.shared
@@ -435,8 +428,10 @@ class PhotoLocationMonitor: NSObject, ObservableObject {
         if isCurrentPeriod {
             // An empty slot (right after a restore) is not "no record yet": Core Data
             // holds the baseline
-            currentRecord = recordManager.getRecord(type: recordType.rawValue, timeFrame: timeFrame)
-                ?? historyManager.bestRecord(type: recordType.rawValue, timeFrame: timeFrame, around: photoDate)
+            currentRecord = historyManager.baseline(
+                slot: recordManager.getRecord(type: recordType.rawValue, timeFrame: timeFrame),
+                type: recordType.rawValue, timeFrame: timeFrame, around: photoDate
+            )
         } else {
             let components = calendar.dateComponents([.year, .month], from: photoDate)
             switch timeFrame {
@@ -498,7 +493,7 @@ class PhotoLocationMonitor: NSObject, ObservableObject {
 
         // If neither a new record nor replacing a recent one, skip
         guard isNewRecord || shouldReplaceRecent else {
-            return (created: false, notifiable: false)
+            return (created: false, alert: .none)
         }
 
         // Create the new record detail with photo attached
@@ -515,6 +510,12 @@ class PhotoLocationMonitor: NSObject, ObservableObject {
             source: .photo
         )
 
+        // Decided before the save, which adds today's row. Attaching a photo to a recent
+        // record isn't a new achievement.
+        let alert = isNewRecord
+            ? historyManager.alert(forBeating: currentRecord, type: recordType.rawValue, timeFrame: timeFrame, at: photoDate)
+            : .none
+
         if shouldReplaceRecent, let oldRecord = currentRecord {
             // Delete the old record and create the new one with photo
             historyManager.deleteRecord(recordId: oldRecord.id)
@@ -529,7 +530,7 @@ class PhotoLocationMonitor: NSObject, ObservableObject {
             // a past-period row only belongs in history
             if isCurrentPeriod {
                 recordManager.setRecord(type: recordType.rawValue, timeFrame: timeFrame, record: newRecord)
-                recordManager.incrementBadge(for: timeFrame)
+                recordManager.incrementBadge(for: timeFrame, alert: alert)
             }
 
             // Notification eligibility based on settings (posted by the caller)
@@ -544,7 +545,7 @@ class PhotoLocationMonitor: NSObject, ObservableObject {
             case .year:
                 shouldNotify = settings.notifyOnYearlyRecords
             case .allTime:
-                shouldNotify = settings.notifyOnAllTimeRecords && isNewRecord  // Don't notify for replacements
+                shouldNotify = settings.notifyOnAllTimeRecords
             }
 
             // Generate thumbnail for the new record
@@ -553,10 +554,10 @@ class PhotoLocationMonitor: NSObject, ObservableObject {
             }
 
             debugLog("📸 Created record from photo: \(recordType.rawValue) (\(timeFrame.rawValue)) = \(value)")
-            return (created: true, notifiable: shouldNotify)
+            return (created: true, alert: alert.ifEnabled(shouldNotify))
         }
 
-        return (created: false, notifiable: false)
+        return (created: false, alert: .none)
     }
 
     /// Geocode a location to get a place name

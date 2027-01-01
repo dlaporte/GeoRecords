@@ -15,7 +15,7 @@ An iOS/iPadOS app that automatically tracks your geographical extremes — furth
 - **Backup & Restore** — Export/import `.georecords` backup files, with automatic safety snapshots before destructive operations
 - **Siri & Shortcuts** — Ask for any record ("What's my furthest north this year?") or your region counts
 - **Home Screen Widgets** — Record and region widgets with map snapshots and photo thumbnails
-- **Configurable Notifications** — One notification per record event, highlighting your biggest achievement, with per-timeframe controls
+- **Configurable Notifications** — An immediate alert when you beat a standing record, highlighting your biggest achievement; pushing it further the same day updates that alert silently, with per-timeframe controls
 - **Metric & Imperial** — Toggle between unit systems for altitude and distance display
 
 ## Requirements

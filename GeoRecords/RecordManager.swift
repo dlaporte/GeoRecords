@@ -268,12 +268,6 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
         updateState = .suppressingNotifications(until: suppressUntil)
     }
 
-    /// Public view of suppression for other notification senders (e.g., the live
-    /// photo monitor must also stay quiet during/after an import)
-    var isSuppressingNotifications: Bool {
-        return shouldSuppressNotifications
-    }
-
     private var shouldSuppressNotifications: Bool {
         switch updateState {
         case .blockingAlerts:
@@ -440,16 +434,16 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
     ///   - timeFrame: The timeframe to check
     ///   - excludeTypes: Record types to skip (used in second pass)
     ///   - logSecondPass: Whether to log second pass updates
-    /// - Returns: Sets of record type strings that were updated / are notifiable
+    /// - Returns: The record types that were updated, and how each should announce itself
     @discardableResult
     private func checkAllRecordTypes(
         params: RecordCheckParams,
         timeFrame: TimeFrame,
         excludeTypes: Set<String> = [],
         logSecondPass: Bool = false
-    ) -> (updated: Set<String>, notifiable: Set<String>) {
+    ) -> (updated: Set<String>, alerts: [String: RecordAlert]) {
         var updated: Set<String> = []
-        var notifiable: Set<String> = []
+        var alerts: [String: RecordAlert] = [:]
 
         // Define all record type checks
         var checks: [RecordTypeCheck] = [
@@ -489,19 +483,19 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
                     debugLog("📍 Second pass: Also set \(check.type.rawValue) record")
                 }
             }
-            if outcome.notifiable {
-                notifiable.insert(check.type.rawValue)
+            if outcome.alert != .none {
+                alerts[check.type.rawValue] = outcome.alert
             }
         }
 
-        return (updated, notifiable)
+        return (updated, alerts)
     }
 
     /// Helper to check and update a record for a specific timeframe.
-    /// Does NOT post notifications itself: updateRecords aggregates the notifiable
-    /// results and posts one "biggest achievement" notification per record type.
-    /// - Returns: whether the record was updated, and whether it qualifies for a
-    ///   notification per this timeframe's settings
+    /// Does NOT post notifications itself: updateRecords aggregates the alerts
+    /// and posts one "biggest achievement" notification per record type.
+    /// - Returns: whether the record was updated, and how it should announce itself
+    ///   (`.none` when this timeframe's alerts are switched off)
     @discardableResult
     private func checkAndUpdateRecord(
         type: String,
@@ -511,7 +505,7 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
         location: CLLocation,
         reverseGeocodedName: String?,
         timeFrame: TimeFrame
-    ) -> (updated: Bool, notifiable: Bool) {
+    ) -> (updated: Bool, alert: RecordAlert) {
         // Stamp the record with the GPS fix's own timestamp, not processing time:
         // deferred background delivery can process a fix minutes later, which matters
         // at month/year boundaries
@@ -524,8 +518,10 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
         // by a restore, wrote "records" for every type that never were (Nov 2026 data).
         let isCurrentPeriod = timeFrame.isCurrentPeriod(for: recordTimestamp)
         let historyManager = RecordHistoryManager.shared
-        let currentRecord = (isCurrentPeriod ? getRecord(type: type, timeFrame: timeFrame) : nil)
-            ?? historyManager.bestRecord(type: type, timeFrame: timeFrame, around: recordTimestamp)
+        let currentRecord = historyManager.baseline(
+            slot: isCurrentPeriod ? getRecord(type: type, timeFrame: timeFrame) : nil,
+            type: type, timeFrame: timeFrame, around: recordTimestamp
+        )
 
         if let current = currentRecord {
             // Calculate delta based on comparison direction
@@ -543,6 +539,9 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
                     source: .location
                 )
 
+                // Decided before the save, which adds today's row
+                let alert = historyManager.alert(forBeating: current, type: type, timeFrame: timeFrame, at: recordTimestamp)
+
                 // Try to save to Core Data first - only update in-memory if successful
                 let saveSucceeded = RecordHistoryManager.shared.addRecord(recordType: type, detail: newRecord)
 
@@ -551,12 +550,12 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
                     // and notifications describe the current period
                     guard isCurrentPeriod else {
                         debugLog("NEW RECORD (past period): \(type) (\(timeFrame.rawValue)) updated to \(newValue)")
-                        return (updated: true, notifiable: false)
+                        return (updated: true, alert: .none)
                     }
                     setRecord(type: type, timeFrame: timeFrame, record: newRecord)
 
-                    // Increment badge for this timeframe
-                    incrementBadge(for: timeFrame)
+                    // Counts only if a standing record fell
+                    incrementBadge(for: timeFrame, alert: alert)
 
                     // A beaten lifetime record is the natural moment to ask for a review
                     if timeFrame == .allTime, RecordType.from(string: type)?.isGeographicExtreme == true {
@@ -582,10 +581,10 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
                     }
 
                     debugLog("NEW RECORD: \(type) (\(timeFrame.rawValue)) updated to \(newValue)")
-                    return (updated: true, notifiable: shouldNotify)
+                    return (updated: true, alert: alert.ifEnabled(shouldNotify))
                 } else {
                     debugLog("❌ Failed to persist record to Core Data - in-memory state NOT updated")
-                    return (updated: false, notifiable: false)
+                    return (updated: false, alert: .none)
                 }
             }
         } else {
@@ -606,7 +605,7 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
 
             if saveSucceeded {
                 guard isCurrentPeriod else {
-                    return (updated: true, notifiable: false)
+                    return (updated: true, alert: .none)
                 }
                 setRecord(type: type, timeFrame: timeFrame, record: newRecord)
 
@@ -615,27 +614,15 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
                     promptForPhoto(recordType: type, detail: newRecord)
                 }
 
-                // Initial monthly/yearly records are meaningful milestones (notifiable),
-                // but not initial all-time (first-time setup isn't noteworthy)
-                let shouldNotify: Bool
-                switch timeFrame {
-                case .daily:
-                    shouldNotify = false
-                case .month:
-                    shouldNotify = settings.notifyOnMonthlyRecords
-                case .year:
-                    shouldNotify = settings.notifyOnYearlyRecords
-                case .allTime:
-                    shouldNotify = false  // Don't notify for initial all-time records
-                }
-
-                return (updated: true, notifiable: shouldNotify)
+                // A period's first record beat nothing, so it isn't news: the first
+                // fix of a year would otherwise announce all six types at once
+                return (updated: true, alert: .none)
             } else {
                 debugLog("❌ Failed to persist initial record to Core Data - in-memory state NOT updated")
-                return (updated: false, notifiable: false)
+                return (updated: false, alert: .none)
             }
         }
-        return (updated: false, notifiable: false)
+        return (updated: false, alert: .none)
     }
 
     // MARK: - Geocoding Helper
@@ -864,9 +851,9 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
 
         let altitudeExclusion: Set<String> = excludeAltitudeRecord ? [RecordType.up.rawValue] : []
 
-        // Collects, per record type, every timeframe that qualifies for a notification;
-        // ONE notification per type is posted at the end with the most significant one
-        var notifiableTimeFrames: [String: Set<TimeFrame>] = [:]
+        // Collects, per record type, the timeframes whose standing record fell and those
+        // that only improved today's; announced once per type at the end
+        var alerts: [String: [TimeFrame: RecordAlert]] = [:]
 
         // FIRST PASS: Check all records with normal thresholds
         // Only update records that exceed the configured delta thresholds
@@ -874,8 +861,8 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
         for timeFrame in TimeFrame.allCases {
             let result = checkAllRecordTypes(params: params, timeFrame: timeFrame, excludeTypes: altitudeExclusion)
             updatedRecords[timeFrame] = result.updated
-            for type in result.notifiable {
-                notifiableTimeFrames[type, default: []].insert(timeFrame)
+            for (type, alert) in result.alerts {
+                alerts[type, default: [:]][timeFrame] = alert
             }
         }
 
@@ -913,19 +900,30 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
                 excludeTypes: updated.union(altitudeExclusion),
                 logSecondPass: true
             )
-            for type in secondPass.notifiable {
-                notifiableTimeFrames[type, default: []].insert(timeFrame)
+            for (type, alert) in secondPass.alerts {
+                alerts[type, default: [:]][timeFrame] = alert
             }
         }
 
-        // Post ONE notification per record type, carrying the most significant timeframe
-        // beaten (lifetime > yearly > monthly). A border crossing that sets monthly +
-        // yearly + lifetime records produces a single "lifetime" banner, not three.
-        if !shouldSuppressNotifications {
-            for (type, timeFrames) in notifiableTimeFrames {
-                guard let best = TimeFrame.mostSignificant(of: timeFrames),
-                      let detail = getRecord(type: type, timeFrame: best) else { continue }
+        announce(alerts)
+    }
+
+    /// Post ONE notification per record type, carrying the most significant timeframe
+    /// whose standing record fell (lifetime > yearly > monthly). A border crossing that
+    /// beats monthly + yearly + lifetime records produces a single "lifetime" banner,
+    /// not three. A type that only improved on today's own record updates today's
+    /// banner without a sound.
+    func announce(_ alerts: [String: [TimeFrame: RecordAlert]]) {
+        guard !shouldSuppressNotifications else { return }
+        for (type, byTimeFrame) in alerts {
+            switch RecordAlert.announcement(for: byTimeFrame) {
+            case .post(let best):
+                guard let detail = getRecord(type: type, timeFrame: best) else { continue }
                 sendRecordNotification(recordType: type, detail: detail)
+            case .refresh(let improved):
+                refreshDeliveredNotification(recordType: type, improved: improved)
+            case nil:
+                continue
             }
         }
     }
@@ -970,18 +968,8 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
                 return
             }
 
-            let content = UNMutableNotificationContent()
-
-            // Use shared formatting logic
-            let formattedValue = detail.formattedValue(unitSystem: SettingsManager.shared.unitSystem)
-
-            // Updated notification: Split text into title and body for better wrapping.
-            // Include the timeframe so simultaneous monthly/yearly/lifetime records read as distinct.
-            content.title = "You've set a new \(detail.timeFrame.rawValue.lowercased()) \(recordType) record"
-            content.body = Self.recordNotificationBody(value: formattedValue, locationName: detail.locationName)
+            let content = recordNotificationContent(recordType: recordType, detail: detail)
             content.sound = .default
-
-            content.userInfo = ["recordType": recordType, "timeFrame": detail.timeFrame.rawValue]
 
             let request = UNNotificationRequest(identifier: NotificationIdentifier.newRecord(type: recordType), content: content, trigger: nil)
 
@@ -990,6 +978,44 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
                 debugLog("✅ Notification sent successfully for \(recordType)")
             } catch {
                 debugLog("❌ Failed to send notification: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func recordNotificationContent(recordType: String, detail: RecordDetail) -> UNMutableNotificationContent {
+        let content = UNMutableNotificationContent()
+
+        // Use shared formatting logic
+        let formattedValue = detail.formattedValue(unitSystem: SettingsManager.shared.unitSystem)
+
+        // Updated notification: Split text into title and body for better wrapping.
+        // Include the timeframe so simultaneous monthly/yearly/lifetime records read as distinct.
+        content.title = "You've set a new \(detail.timeFrame.rawValue.lowercased()) \(recordType) record"
+        content.body = Self.recordNotificationBody(value: formattedValue, locationName: detail.locationName)
+        content.userInfo = ["recordType": recordType, "timeFrame": detail.timeFrame.rawValue]
+        return content
+    }
+
+    /// Bring today's banner for a record type up to date without a sound or a wake.
+    /// Does nothing when there is no such banner: it was dismissed, or the record is
+    /// its period's first and never alerted.
+    private func refreshDeliveredNotification(recordType: String, improved: Set<TimeFrame>) {
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let identifier = NotificationIdentifier.newRecord(type: recordType)
+            guard let delivered = await center.deliveredNotifications().first(where: { $0.request.identifier == identifier }),
+                  let rawValue = delivered.request.content.userInfo["timeFrame"] as? String,
+                  let timeFrame = TimeFrame(rawValue: rawValue),
+                  RecordAlert.shouldRefresh(banner: timeFrame, deliveredAt: delivered.date, improved: improved),
+                  let detail = getRecord(type: recordType, timeFrame: timeFrame) else { return }
+
+            let content = recordNotificationContent(recordType: recordType, detail: detail)
+            content.interruptionLevel = .passive
+            do {
+                try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+                debugLog("🔕 Banner updated quietly for \(recordType)")
+            } catch {
+                debugLog("❌ Failed to update banner: \(error.localizedDescription)")
             }
         }
     }
@@ -1046,8 +1072,12 @@ class RecordManager: NSObject, ObservableObject, RecordManaging {
 
     // MARK: - Badge Management
 
-    /// Increment badge count for a timeframe when a new record is set
-    func incrementBadge(for timeFrame: TimeFrame) {
+    /// Increment badge count for a timeframe when a standing record falls. Improving
+    /// today's own record, or setting a period's first, isn't counted: a long drive
+    /// would run the count into the dozens for one achievement. Counted even when the
+    /// timeframe's alerts are switched off.
+    func incrementBadge(for timeFrame: TimeFrame, alert: RecordAlert) {
+        guard alert == .alert else { return }
         switch timeFrame {
         case .daily:
             break  // No badge for daily records

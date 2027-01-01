@@ -1093,6 +1093,24 @@ class RecordHistoryManager: ObservableObject {
         return RecordDetail(from: entry)
     }
 
+    /// What a fix or photo taken at `date` has to beat: the in-memory slot, unless it is
+    /// empty or left over from another period (the app can stay in memory across
+    /// midnight on December 31), then Core Data's best for the date's own period
+    nonisolated static func baseline(slot: RecordDetail?, type: String, timeFrame: TimeFrame, around date: Date,
+                                     in context: NSManagedObjectContext) -> RecordDetail? {
+        if let slot, timeFrame.isCurrentPeriod(for: slot.timestamp, now: date) { return slot }
+        return bestRecord(type: type, timeFrame: timeFrame, around: date, in: context)
+    }
+
+    func baseline(slot: RecordDetail?, type: String, timeFrame: TimeFrame, around date: Date) -> RecordDetail? {
+        Self.baseline(slot: slot, type: type, timeFrame: timeFrame, around: date, in: context)
+    }
+
+    /// How a record about to be saved should announce itself; call before `addRecord`
+    func alert(forBeating previous: RecordDetail?, type: String, timeFrame: TimeFrame, at date: Date) -> RecordAlert {
+        RecordAlert.forNewRecord(beating: previous, type: type, timeFrame: timeFrame, at: date, in: context)
+    }
+
     /// Get the best (most extreme) record for a given type and year
     /// Used for checking if a historical yearly record exists
     /// Note: Only returns Yearly records - Lifetime and Monthly records are managed separately
